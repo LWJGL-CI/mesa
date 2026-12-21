@@ -73,6 +73,15 @@ static const struct vk_instance_extension_table instance_extensions = {
    .EXT_debug_utils = true,
 };
 
+/* LWJGL loads the driver directly, without a loader to enumerate layers. */
+VKAPI_ATTR VkResult VKAPI_CALL
+kk_EnumerateInstanceLayerProperties(uint32_t *pPropertyCount,
+                                   VkLayerProperties *pProperties)
+{
+   *pPropertyCount = 0;
+   return VK_SUCCESS;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 kk_EnumerateInstanceExtensionProperties(const char *pLayerName,
                                         uint32_t *pPropertyCount,
@@ -239,6 +248,13 @@ kk_GetInstanceProcAddr(VkInstance _instance, const char *pName)
 
 PUBLIC VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
 vk_icdGetInstanceProcAddr(VkInstance instance, const char *pName)
+{
+   return kk_GetInstanceProcAddr(instance, pName);
+}
+
+/* LWJGL and GLFW both look up the standard Vulkan entry point by name. */
+PUBLIC VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
+vkGetInstanceProcAddr(VkInstance instance, const char *pName)
 {
    return kk_GetInstanceProcAddr(instance, pName);
 }

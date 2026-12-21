@@ -1,0 +1,80 @@
+name: LWJGL Build
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    name: macOS arm64
+    runs-on: lwjgl-macos-26-arm64
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '26.0'
+      DRIVER: build/src/kosmickrisp/vulkan/libvulkan_kosmickrisp.dylib
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Install dependencies
+        run: |
+          brew install cmake meson ninja pkgconf libclc llvm spirv-headers spirv-llvm-translator spirv-tools
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install mako packaging pyyaml
+      - name: Build static SPIRV-Tools
+        run: |
+          # Homebrew only provides shared libraries. Match the installed SDK headers and tools.
+          SPIRV_TOOLS_VERSION="$(brew list --versions spirv-tools | awk '{print $2}' | cut -d_ -f1)"
+          git clone --depth 1 --branch "vulkan-sdk-$SPIRV_TOOLS_VERSION" https://github.com/KhronosGroup/SPIRV-Tools.git "$RUNNER_TEMP/spirv-tools"
+          cmake -G Ninja -S "$RUNNER_TEMP/spirv-tools" -B "$RUNNER_TEMP/spirv-tools-build" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/spirv-tools-static" \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DSPIRV-Headers_SOURCE_DIR="$(brew --prefix spirv-headers)" \
+            -DSPIRV_SKIP_EXECUTABLES=ON \
+            -DSPIRV_SKIP_TESTS=ON
+          cmake --build "$RUNNER_TEMP/spirv-tools-build" --target install
+      - name: Build KosmicKrisp
+        run: |
+          source "$RUNNER_TEMP/venv/bin/activate"
+          export PATH="$PATH:$(brew --prefix llvm)/bin"
+          export PKG_CONFIG_PATH="$RUNNER_TEMP/spirv-tools-static/lib/pkgconfig"
+          meson setup build --buildtype=release -Dplatforms=macos -Dvulkan-drivers=kosmickrisp -Dgallium-drivers= -Dopengl=false -Dzstd=disabled --prefer-static
+          meson compile -C build vulkan_kosmickrisp
+      - name: Verify standalone driver
+        run: |
+          lipo "$DRIVER" -verify_arch arm64
+          strip -u -r "$DRIVER"
+          otool -L "$DRIVER"
+          if otool -L "$DRIVER" | tail -n +3 | grep -vE '^[[:space:]]+(/usr/lib/|/System/Library/)'; then
+            echo "Unexpected non-system dependency"
+            exit 1
+          fi
+          python3 - "$DRIVER" <<'PY'
+          import ctypes as c
+          import sys
+
+          lib = c.CDLL(sys.argv[1])
+          get = lib.vkGetInstanceProcAddr
+          get.argtypes = [c.c_void_p, c.c_char_p]
+          get.restype = c.c_void_p
+          for name in (b'vkCreateInstance', b'vkEnumerateInstanceExtensionProperties', b'vkEnumerateInstanceLayerProperties', b'vkEnumerateInstanceVersion'):
+              if not get(None, name):
+                  sys.exit(f'Missing Vulkan entry point: {name.decode()}')
+          PY
+      - name: Record upstream revision
+        run: git log -1 --pretty=format:%H HEAD^ > "$DRIVER.git"
+      - name: Upload artifact and upstream revision
+        env:
+          AWS_DEFAULT_REGION: us-east-1
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        run: |
+          for file in "$DRIVER" "$DRIVER.git"; do
+            aws s3 cp "$file" s3://lwjgl-build/nightly/macosx/arm64/ --cache-control "public,must-revalidate,proxy-revalidate,max-age=0"
+          done
